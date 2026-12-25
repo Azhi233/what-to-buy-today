@@ -103,6 +103,26 @@ def test_matches_keyword_compound_gpu_and_cpu_suffixes():
     assert not matches_keyword("RTX 4070 Ti 12G", "RTX 4070 Ti Super")
 
 
+@pytest.mark.parametrize("title,keyword,matched", [
+    ("显卡 RTX 5070 Ti游戏版", "5070 Ti", True),
+    ("RTX 5070 标准版", "5070Ti", False),
+    ("RTX 15070 Ti", "RTX 5070 Ti", False),
+    ("RTX 4070 TiSuper版", "RTX4070 Ti Super", True),
+    ("RTX 4070 Ti Super", "4070 Ti", False),
+    ("RX7900XTX公版", "RX 7900 XT", False),
+    ("9955HX3D笔记本", "9955 HX 3D", True),
+    ("9955HX笔记本", "9955 HX3D", False),
+    ("9800 X3D盒装", "9800X3D", True),
+    ("大疆 Spark", "DGX Spark", False),
+    ("iPhone 150 Pro", "iPhone 15 Pro", False),
+    ("iPhone 15 Product", "iPhone 15 Pro", False),
+    ("iPhone15ProMax国行", "iPhone 15 Pro Max", True),
+    ("魔霸8 5070Ti", "魔霸9 5070Ti", False),
+])
+def test_single_models_and_token_boundaries(title, keyword, matched):
+    assert matches_keyword(title, keyword) is matched
+
+
 # ── evaluate_item：排除词 ─────────────────────────────────────
 
 def test_evaluate_item_exclude_keyword_filters_full_title():
@@ -321,3 +341,35 @@ def test_score_seller_authenticity_distinguishes_personal_vs_reseller():
     assert v_personal["deal_label"] == "个人好价"
     assert v_reseller["deal_label"] == "疑似二手商"
     assert v_personal["deal_score"] > v_reseller["deal_score"]
+
+
+def test_seller_signals_ignore_negations_and_overlaps():
+    from config import PERSONAL_SELLER_SIGNALS, RESELLER_RULES
+
+    result = score_seller_authenticity(
+        {"title": "没有发票 不在保 不支持验货宝", "seller_history": "高价回收 高价回收"},
+        RESELLER_RULES, PERSONAL_SELLER_SIGNALS,
+    )
+    assert result["personal_hits"] == []
+    assert result["reseller_score"] == 1
+    assert "高价回收" in result["reseller_hits"][0]
+
+
+@pytest.mark.parametrize("price", [0, -1, None, True, float("nan"), float("inf")])
+def test_invalid_prices_never_pass(price):
+    result = evaluate_item({"title": "测试", "price": price}, 1000, 0, [], reference_price=800)
+    assert not result["pass"]
+    assert "价格无效" in result["hard"]
+
+
+def test_anomaly_switch_and_unrounded_thresholds():
+    def verdict(price, ratio):
+        return evaluate_item({"title": "测试", "price": price, "seller_credit": "信用极好"}, 15000, 0, [],
+                             reference_price=10000, anomaly_ratio=ratio, hard_anomaly_ratio=0.5)
+
+    assert verdict(3000, 0)["warn"] == []
+    assert verdict(3000, 0)["deal_label"] != "高危低价"
+    assert verdict(4999.99, 0.75)["deal_label"] == "高危低价"
+    assert verdict(5000, 0.75)["deal_label"] == "偏低警惕"
+    assert verdict(7499.99, 0.75)["deal_label"] == "偏低警惕"
+    assert verdict(7500, 0.75)["warn"] == []

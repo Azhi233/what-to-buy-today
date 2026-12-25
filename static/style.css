@@ -214,6 +214,7 @@ body {
 .modal {
   background: var(--panel); border: 1px solid var(--border); border-radius: 12px;
   padding: 20px; width: 420px; max-width: 90vw; display: flex; flex-direction: column; gap: 12px;
+  max-height: 90vh; overflow-y: auto;
 }
 .modal h3 { font-size: 16px; }
 .modal-actions { display: flex; justify-content: flex-end; gap: 8px; margin-top: 6px; }

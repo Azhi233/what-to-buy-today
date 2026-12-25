@@ -51,6 +51,32 @@ def test_add_product_validates_price_range():
     assert resp.status_code == 400
 
 
+def test_reference_price_crud_and_legacy_update():
+    client = app.test_client()
+    payload = {"keyword": "测试显卡", "max_price": 800}
+    created = client.post("/api/products", json={**payload, "reference_price": "999.50"})
+    assert created.status_code == 200
+    pid = created.get_json()["id"]
+    endpoint = f"/api/products/{pid}"
+
+    def reference():
+        products = client.get("/api/products").get_json()
+        return next(p["reference_price"] for p in products if p["id"] == pid)
+
+    try:
+        assert reference() == 999.5  # 参考价不是预算上限
+        assert client.put(endpoint, json={**payload, "max_price": 900}).status_code == 200
+        assert reference() == 999.5
+        for value in (-1, "nan", "inf", True, [], None):
+            assert client.put(endpoint, json={**payload, "reference_price": value}).status_code == 400
+        assert reference() == 999.5
+        for value in (700.25, 0):
+            assert client.put(endpoint, json={**payload, "reference_price": value}).status_code == 200
+            assert reference() == value
+    finally:
+        client.delete(endpoint)
+
+
 def test_remote_api_requires_token_when_unset():
     client = app.test_client()
     resp = client.get("/api/status", environ_base={"REMOTE_ADDR": "10.1.2.3"})

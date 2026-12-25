@@ -131,7 +131,7 @@ async function loadProducts() {
     const list = await api('/api/products');
     const tbody = $('#products-table tbody');
     if (!list.length) {
-      tbody.innerHTML = '<tr><td colspan="8" class="empty">还没有监控商品，用上面的表单添加</td></tr>';
+      tbody.innerHTML = '<tr><td colspan="9" class="empty">还没有监控商品，用上面的表单添加</td></tr>';
       return;
     }
     tbody.innerHTML = list.map((p) => `
@@ -139,7 +139,8 @@ async function loadProducts() {
         <td><span class="badge ${p.enabled ? 'badge-yes' : 'badge-off'}">${p.enabled ? '监控中' : '已停用'}</span></td>
         <td><strong>${esc(p.keyword)}</strong></td>
         <td class="price">${fmtPrice(p.min_price)} ~ ${fmtPrice(p.max_price)}</td>
-        <td class="price">推送 ${fmtPrice(p.push_min_price || p.min_price)} ~ ${fmtPrice(p.push_max_price || p.max_price)}</td>
+        <td class="price">${fmtPrice(p.push_min_price || p.min_price)} ~ ${fmtPrice(p.push_max_price || p.max_price)}</td>
+        <td class="price">${p.reference_price ? fmtPrice(p.reference_price) : '样本中位价'}</td>
         <td>${esc(p.exclude_keywords || '—')}</td>
         <td>${esc(p.must_include || '—')}</td>
         <td>${esc(p.created_at)}</td>
@@ -172,6 +173,7 @@ $('#product-form').addEventListener('submit', async (e) => {
         min_price: $('#pf-min').value || 0,
         push_max_price: $('#pf-push-max').value || 0,
         push_min_price: $('#pf-push-min').value || 0,
+        reference_price: $('#pf-reference').value || 0,
         exclude_keywords: $('#pf-exclude').value.trim(),
         must_include: $('#pf-must').value.trim(),
       }),
@@ -210,6 +212,7 @@ async function editProduct(id) {
   $('#me-min').value = p.min_price;
   $('#me-push-max').value = p.push_max_price || '';
   $('#me-push-min').value = p.push_min_price || '';
+  $('#me-reference').value = p.reference_price || '';
   $('#me-exclude').value = p.exclude_keywords;
   $('#me-must').value = p.must_include || '';
   openModal('编辑商品');
@@ -222,6 +225,7 @@ async function openAddModal() {
   $('#me-min').value = '';
   $('#me-push-max').value = '';
   $('#me-push-min').value = '';
+  $('#me-reference').value = '';
   $('#me-exclude').value = '';
   $('#me-must').value = '';
   openModal('添加商品');
@@ -244,6 +248,7 @@ $('#modal-form').addEventListener('submit', async (e) => {
     min_price: $('#me-min').value || 0,
     push_max_price: $('#me-push-max').value || 0,
     push_min_price: $('#me-push-min').value || 0,
+    reference_price: $('#me-reference').value || 0,
     exclude_keywords: $('#me-exclude').value.trim(),
     must_include: $('#me-must').value.trim(),
   };
@@ -974,6 +979,7 @@ async function obSaveProduct() {
         keyword,
         max_price: maxPrice,
         min_price: $('#ob-prod-min').value || 0,
+        reference_price: $('#ob-prod-reference').value || 0,
         exclude_keywords: $('#ob-prod-exclude').value.trim(),
         must_include: '',
       }),

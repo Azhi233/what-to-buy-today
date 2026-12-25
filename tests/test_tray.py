@@ -1,5 +1,4 @@
 """tray.py 系统托盘：菜单结构与图标生成。"""
-import os
 import sys
 
 sys.path.insert(0, ".")
@@ -13,10 +12,14 @@ def test_icon_image_generated():
     assert img.mode == "RGBA"
 
 
-def test_python_prefers_venv():
-    """_python() 应优先返回 .venv 解释器。"""
-    p = _python()
-    assert os.path.basename(os.path.dirname(p)) == "Scripts"
+def test_python_prefers_venv(tmp_path, monkeypatch):
+    """无虚拟环境时用当前解释器，有安装目录时优先用其解释器。"""
+    monkeypatch.setattr("tray.BASE_DIR", str(tmp_path))
+    assert _python() == sys.executable
+    interpreter = tmp_path / ".venv" / "Scripts" / "python.exe"
+    interpreter.parent.mkdir(parents=True)
+    interpreter.touch()
+    assert _python() == str(interpreter)
 
 
 def test_single_instance_lock_defined():

@@ -14,6 +14,7 @@ import ctypes
 import logging
 import logging.handlers
 import hmac
+import math
 import os
 import re
 import sys
@@ -203,6 +204,7 @@ def api_products():
             "min_price": row["min_price"],
             "push_min_price": row["push_min_price"] or 0,
             "push_max_price": row["push_max_price"] or 0,
+            "reference_price": row["reference_price"] or 0,
             "exclude_keywords": row["exclude_keywords"],
             "must_include": row["must_include"] or "",
             "enabled": bool(row["enabled"]),
@@ -218,25 +220,42 @@ def api_add_product():
         return jsonify(err[0]), err[1]
     pid = db.add_product(payload["keyword"], payload["max_price"], payload["min_price"],
                          payload["exclude_keywords"], 1, payload["must_include"],
-                         payload["push_min_price"], payload["push_max_price"])
+                         payload["push_min_price"], payload["push_max_price"],
+                         reference_price=payload["reference_price"] or 0)
     return jsonify({"ok": True, "id": pid})
 
 
 def _validate_price_pair(data, require_keyword: bool):
     """校验商品表单（POST/PUT 共用），返回 (payload, error_response)。"""
+    if not isinstance(data, dict) or not isinstance(data.get("keyword", ""), str):
+        return None, ({"ok": False, "error": "商品格式错误"}, 400)
     keyword = (data.get("keyword") or "").strip()
     if require_keyword and not keyword:
         return None, ({"ok": False, "error": "关键词不能为空"}, 400)
+    if any(not isinstance(data.get(field) or "", str) for field in ("exclude_keywords", "must_include")):
+        return None, ({"ok": False, "error": "筛选词必须是文本"}, 400)
+
+    def price(name):
+        raw = data.get(name, 0)
+        if isinstance(raw, bool):
+            raise ValueError
+        value = float(0 if raw == "" else raw)
+        if not math.isfinite(value) or value < 0:
+            raise ValueError
+        return value
+
     try:
-        max_price = float(data.get("max_price", 0))
-        min_price = float(data.get("min_price", 0))
-        push_max = float(data.get("push_max_price", 0) or 0)
-        push_min = float(data.get("push_min_price", 0) or 0)
-    except (TypeError, ValueError):
+        max_price = price("max_price")
+        min_price = price("min_price")
+        push_max = price("push_max_price")
+        push_min = price("push_min_price")
+        # 旧版客户端不发送此字段：编辑时保留原值；显式传 0 才关闭。
+        reference_price = price("reference_price") if "reference_price" in data else None
+    except (TypeError, ValueError, OverflowError):
         return None, ({"ok": False, "error": "价格格式错误"}, 400)
     if max_price <= 0:
         return None, ({"ok": False, "error": "最高价格必须大于 0"}, 400)
-    if min_price < 0 or min_price > max_price:
+    if min_price > max_price:
         return None, ({"ok": False, "error": "最低价格必须在 0 到最高价格之间"}, 400)
     # 推送区间校验：必须落在监测区间内（留空=与监测区间一致）
     eff_push_min = push_min if push_min > 0 else min_price
@@ -249,6 +268,7 @@ def _validate_price_pair(data, require_keyword: bool):
         "min_price": min_price,
         "push_min_price": push_min,
         "push_max_price": push_max,
+        "reference_price": reference_price,
         "exclude_keywords": data.get("exclude_keywords", "") or "",
         "must_include": data.get("must_include", "") or "",
     }, None
@@ -261,7 +281,8 @@ def api_update_product(pid):
         return jsonify(err[0]), err[1]
     db.update_product(pid, payload["keyword"], payload["max_price"], payload["min_price"],
                       payload["exclude_keywords"], payload["must_include"],
-                      payload["push_min_price"], payload["push_max_price"])
+                      payload["push_min_price"], payload["push_max_price"],
+                      reference_price=payload["reference_price"])
     return jsonify({"ok": True})
 
 

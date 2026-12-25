@@ -38,3 +38,11 @@ def test_validate_config_rejects_missing_keyword(monkeypatch):
 
     monkeypatch.setattr("run.MONITOR_ITEMS", [{"max_price": 5000}])
     assert not validate_config()
+
+
+def test_validate_config_rejects_invalid_reference(monkeypatch):
+    from run import validate_config
+
+    for value in (-1, "nan", "inf", "无效"):
+        monkeypatch.setattr("run.MONITOR_ITEMS", [{"keyword": "测试", "max_price": 10, "reference_price": value}])
+        assert not validate_config()

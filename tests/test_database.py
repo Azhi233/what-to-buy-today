@@ -1,3 +1,6 @@
+import sqlite3
+from contextlib import closing
+
 from database import Database, parse_exclude_keywords
 
 
@@ -73,3 +76,22 @@ def test_parse_exclude_keywords_keeps_phrase_with_space(tmp_path):
     raw = "iPhone 14,换屏，爆屏"
     assert parse_exclude_keywords(raw) == ["iPhone 14", "换屏", "爆屏"]
     assert parse_exclude_keywords("") == []
+
+
+def test_reference_price_migration_preserves_existing_product(tmp_path):
+    path = str(tmp_path / "legacy.db")
+    with closing(sqlite3.connect(path)) as conn:
+        conn.executescript("""
+            CREATE TABLE monitored_products (
+                id INTEGER PRIMARY KEY, keyword TEXT, max_price REAL, min_price REAL,
+                exclude_keywords TEXT, enabled INTEGER, push_min_price REAL, push_max_price REAL
+            );
+            INSERT INTO monitored_products VALUES (1, '旧商品', 900, 10, '', 1, 20, 800);
+        """)
+    with closing(Database(path)) as db:
+        product = db.get_products()[0]
+        assert (product["keyword"], product["reference_price"], product["push_max_price"]) == ("旧商品", 0, 800)
+        db.update_product(1, "旧商品", 900, 10, "", reference_price=600.5)
+        db.update_product(1, "旧商品", 950, 10, "")
+    with closing(Database(path)) as db:
+        assert db.get_products()[0]["reference_price"] == 600.5

@@ -232,13 +232,13 @@ class Database:
                        min_price: float, exclude_keywords: str,
                        must_include: str = "",
                        push_min_price: float = 0, push_max_price: float = 0,
-                       reference_price: float = 0) -> None:
+                       reference_price: Optional[float] = None) -> None:
         self._execute(
             "UPDATE monitored_products SET keyword=?, max_price=?, min_price=?,"
             " exclude_keywords=?, must_include=?, push_min_price=?, push_max_price=?,"
-            " reference_price=? WHERE id=?",
+            " reference_price=COALESCE(?, reference_price) WHERE id=?",
             (keyword, max_price, min_price, exclude_keywords, must_include,
-             push_min_price or 0, push_max_price or 0, reference_price or 0, product_id),
+             push_min_price or 0, push_max_price or 0, reference_price, product_id),
         )
 
     def delete_product(self, product_id: int) -> None:

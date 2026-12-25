@@ -14,6 +14,7 @@
 ============================================
 """
 
+import math
 import os
 import sys
 
@@ -86,6 +87,18 @@ def _env_int(name: str, default: int) -> int:
         return default
 
 
+def _env_reference_price() -> float:
+    value = _env("MONITOR_REFERENCE_PRICE")
+    try:
+        price = float(value or 0)
+        if math.isfinite(price) and price >= 0:
+            return price
+    except ValueError:
+        pass
+    print("[config] MONITOR_REFERENCE_PRICE 应为非负有限价格，已改用样本中位价", file=sys.stderr)
+    return 0.0
+
+
 # 仪表盘 API 鉴权 Token（环境变量 DASHBOARD_TOKEN；空 = 不启用鉴权，仅建议本机使用）
 DASHBOARD_TOKEN = _env("DASHBOARD_TOKEN")
 
@@ -103,7 +116,7 @@ if _MONITOR_KEYWORD:
             "keyword": _MONITOR_KEYWORD,
             "max_price": _env_int("MONITOR_MAX_PRICE", 5000),
             "min_price": _env_int("MONITOR_MIN_PRICE", 0),
-            "reference_price": _env_int("MONITOR_REFERENCE_PRICE", 0),
+            "reference_price": _env_reference_price(),
             "exclude_keywords": [s.strip() for s in _exclude_raw.split(",") if s.strip()],
             "must_include": [s.strip() for s in _must_raw.split(",") if s.strip()],
         }

@@ -13,6 +13,7 @@
 import argparse
 import asyncio
 import logging
+import math
 import os
 import sys
 import time
@@ -71,8 +72,12 @@ def validate_config() -> bool:
         try:
             max_price = float(item["max_price"])
             min_price = float(item.get("min_price") or 0)
-        except (TypeError, ValueError):
+            reference = float(item.get("reference_price", 0))
+        except (TypeError, ValueError, OverflowError):
             logger.error(f"MONITOR_ITEMS[{i}] ({item['keyword']}) 的价格字段必须是数字！")
+            return False
+        if not all(math.isfinite(p) for p in (max_price, min_price, reference)) or reference < 0:
+            logger.error(f"MONITOR_ITEMS[{i}] 的价格必须为有限数且参考价不能为负！")
             return False
         if max_price <= 0:
             logger.error(f"MONITOR_ITEMS[{i}] ({item['keyword']}) 的 max_price 必须大于 0！")

@@ -145,6 +145,21 @@ python run.py --check                  # 运维：配置与依赖检查
 4. **不买不聊**：看到合适价格用手机 App 手动下单
 5. **看到合适价格及时下单**：闲鱼好货抢手
 
+## 离线评估与参考价
+
+已收集的候选商品可直接用 Python 3.11 评估，不需要登录、联网或安装 Playwright。例如：
+
+```bash
+echo 'RTX 5070 Ti 个人闲置 | 3,600 | 信用极好' | python tools/evaluate_listings.py -k '5070 Ti' --anchor 4000
+```
+
+- `-i` 接受 UTF-8 的 JSON 数组、JSONL、CSV 或文本文件。不传时从标准输入读取 JSON 数组、JSONL 或文本。
+- 每条至少有 `title`、`price`，可选 `seller_credit`、`status`、`url`、`description`、`seller_history`。文本按以上顺序用 `|`、`｜` 或制表符分隔。价格支持 `3600`、`¥3,600`、`0.36万元`；CSV 中含逗号的价格需加双引号。空标题和无效价格不进入评估。
+- `--must` 和 `--exclude` 设必含词与排除词，`--min-price`、`--max-price` 设预算；`--format` 可选 `markdown`、`table`、`json`。JSON 包含原始商品字段，分享前请自行脱敏。
+- 参考价用于判断低价风险，不限制预算。优先用 `--anchor`，否则用同型号可比样本的中位价。个人或商家话术仅用于排序和提醒，不是身份认证，也不会单独触发拦截。
+
+在线监控可在仪表盘添加或编辑商品时设置参考价，留空或设为 `0` 恢复自动估价。单品模式的 `MONITOR_REFERENCE_PRICE` 仅在首次导入配置时生效，不覆盖已有商品。
+
 ## 项目结构
 
 ```

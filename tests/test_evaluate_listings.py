@@ -1,6 +1,12 @@
 """离线评估 CLI（tools/evaluate_listings.py）单元测试。"""
 
+import io
 import json
+import subprocess
+import sys
+from pathlib import Path
+
+import pytest
 
 from tools.evaluate_listings import _parse_text_lines, evaluate_listings, load_listings, main
 
@@ -94,3 +100,76 @@ def test_load_listings_json_and_cli_json_output(tmp_path, capsys):
     assert out["passed"][0]["item"]["price"] == 12800
     low = next(r for r in out["passed"] if r["item"]["price"] == 6500)
     assert any("极端低价" in w for w in low["warn"])
+
+
+def test_sample_median_uses_comparable_models_not_budget():
+    items = [
+        {"title": "5070Ti 16G", "price": 900},
+        {"title": "5070 Ti 16G", "price": 1100},
+        {"title": "5070 16G", "price": 200},
+        {"title": "5070Ti 8G", "price": 300},
+        {"title": "5070Ti 16G 配件", "price": 100},
+        {"title": "5070Ti 16G 加微信", "price": 50},
+    ]
+    report = evaluate_listings(items, keyword="5070 Ti", max_price=950, must_include=["16G"], exclude_keywords=["配件"])
+    assert report["sample_median"] == 1000
+    assert report["passed_count"] == 1
+    assert report["passed"][0]["price_ratio"] == 0.9
+    assert evaluate_listings(items, keyword="其他型号")["anchor_source"] == "none"
+    assert evaluate_listings(items, keyword="其他型号", anchor_price=800)["anchor_source"] == "external"
+
+
+def test_csv_bom_and_jsonl_prices(tmp_path):
+    src = tmp_path / "sample.csv"
+    src.write_text('title,price\n商品一,"￥12,300.50"\n商品二,1.23万元\n', encoding="utf-8-sig")
+    assert [item["price"] for item in load_listings(str(src))] == [12300.5, 12300]
+    src = tmp_path / "sample.jsonl"
+    bad_prices = [0, -30, True, float("nan"), float("inf"), 1e308, "-900", "9,5", "50-100", "1e6"]
+    records = [None, [], {"title": "", "price": 10}, {"title": "商品", "price": "¥1.2万"}]
+    records.extend({"title": "商品", "price": value} for value in bad_prices)
+    src.write_text("\n".join(map(json.dumps, records)), encoding="utf-8-sig")
+    assert [item["price"] for item in load_listings(str(src))] == [12000]
+    assert not _parse_text_lines("| 3\n商品 | -3\n商品 | 0\n商品 | 12,34")
+
+
+@pytest.mark.parametrize("args", [["--anchor", "inf"], ["--min-price", "nan"], ["--max-price", "-10"],
+                                  ["--min-price", "300", "--max-price", "100"]])
+def test_bad_price_arguments(args, monkeypatch, capsys):
+    monkeypatch.setattr(sys, "stdin", io.StringIO("商品 | 20"))
+    assert main(args) == 2
+    result = capsys.readouterr()
+    assert result.out == "" and result.err.startswith("输入错误：")
+
+
+def test_cli_input_errors_do_not_print_paths_or_records(tmp_path, capsys):
+    path = tmp_path / "private-input.json"
+    path.write_text('[{"title":"invalid-record"', encoding="utf-8")
+    assert main(["-i", str(path)]) == 2
+    err = capsys.readouterr().err
+    assert "Traceback" not in err and str(path) not in err and "invalid-record" not in err
+
+
+def test_unquoted_csv_thousands_cannot_be_silently_truncated(tmp_path):
+    path = tmp_path / "sample.csv"
+    path.write_text("title,price\n商品,12,300\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="CSV 列数"):
+        load_listings(str(path))
+
+
+def test_cli_markdown_escapes_untrusted_titles(monkeypatch, capsys):
+    raw = json.dumps([{"title": "商品|<br>\n[详情](url)", "price": 18.5}])
+    monkeypatch.setattr(sys, "stdin", io.StringIO(raw))
+    assert main([]) == 0
+    md = capsys.readouterr().out
+    assert r"商品\|&lt;br&gt; \[详情\]" in md
+    assert "¥18.50" in md
+
+
+def test_cli_runs_without_site_packages_from_another_directory(tmp_path):
+    cli = Path(__file__).resolve().parents[1] / "tools" / "evaluate_listings.py"
+    proc = subprocess.run([sys.executable, "-I", "-S", "-X", "utf8", str(cli), "-k", "5070 Ti", "--format", "json"],
+                          input="RTX5070Ti显卡 | ￥2,000\nRTX5070 | 3000", encoding="utf-8",
+                          capture_output=True, cwd=tmp_path, check=True, timeout=10)
+    report = json.loads(proc.stdout)
+    assert report["passed_count"] == report["rejected_count"] == 1
+    assert report["sample_median"] == 2000

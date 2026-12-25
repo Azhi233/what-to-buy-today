@@ -10,12 +10,14 @@ import random
 import threading
 import time
 from datetime import datetime
+from statistics import median
 
 from config import (MIN_SELLER_CREDIT, MONITOR_ITEMS, MONITOR_SETTINGS,
                     PERSONAL_SELLER_SIGNALS, PRICE_ANOMALY_HARD_RATIO, PRICE_ANOMALY_RATIO,
                     RESELLER_RULES, SCAM_RULES, STRICT_UNKNOWN_CREDIT)
 from database import Database, parse_exclude_keywords
-from monitor import GoofishMonitor, evaluate_item
+from monitor import GoofishMonitor, comparable_prices, evaluate_item, valid_listing_price
+from monitor import _iqr_trim as _iqr_trim  # 兼容原有导入；统计实现由线上和离线共用
 from notifier import BarkNotifier, NotifierManager
 
 logger = logging.getLogger(__name__)
@@ -37,8 +39,6 @@ CLEANUP_AFTER_HOUR = 3                # 每日自动清理最早本地时间（�
 ZERO_STREAK_THRESHOLD = 3             # 连续 N 轮零结果判定登录/风控异常，见 B3
 ALERT_DEDUP_SECONDS = 6 * 3600        # 同类告警去重窗口（秒），见 H-06
 BATCH_SUMMARY_THRESHOLD = 10          # 单轮匹配数超过该值合并为摘要推送，见 B4
-IQR_MULTIPLIER = 1.5                  # IQR 离群值剔除系数（1.5 倍四分位距），见 T-01
-IQR_MIN_SAMPLES = 5                   # IQR 剔除所需最少样本数，样本过少不剔除
 DEFAULT_MAX_PRICE = 99999             # config 缺省 max_price 时的兜底上限（元），几乎不设上限
 
 
@@ -422,40 +422,23 @@ class MonitorService:
             max_price=max_price,       # 用于万元缩写量级判断
             min_price=min_price,       # 用于万元缩写可疑字面价格判断
         )
+        items = [i for i in items or [] if valid_listing_price(i.get("price"))]
         if not items:
             logger.warning(f"[{keyword}] 未获取到任何商品")
             self.db.log_check(keyword, "ok", 0, 0, "未获取到商品")
             return
 
-        # ---- 第 1 遍：基于"核心商品"计算参考价格 ----
-        # 核心商品两步筛选：
-        #   ① must_include 必含词（区分同配置/正品，排除配件与无关品类）
-        #   ② IQR 剔除统计极端 outliers（极低价引流标价、极高配机型），仅保留主流价格带
-        # 这样无论用户 min/max 设得多窄，过滤后均价都能代表样本里的主流价位。
-        samples_by_config = []
-        for i in items:
-            price = i.get("price")
-            if not price or price <= 0:
-                continue
-            title = i.get("title", "") or ""
-            if any(kw and kw not in title for kw in must_include):
-                continue
-            samples_by_config.append(price)
-
-        core_prices = sorted(samples_by_config)
-        core_prices = _iqr_trim(core_prices)
+        # 搜索阶段已匹配型号；预算仅用于评估，不截断市场样本。
+        core_prices = comparable_prices(items, must_include, exclude_keywords, SCAM_RULES)
         core_count = len(core_prices)
-
-        # 参考中位价：优先用核心商品，其次退回全部商品
-        median_price = core_prices[len(core_prices) // 2] if core_prices else 0.0
+        median_price = median(core_prices) if core_prices else 0.0
 
         # ---- 记录价格历史（原始均值 + 过滤后核心指标） ----
         all_prices = sorted(i["price"] for i in items if i.get("price"))
         if all_prices:
             self.db.record_price_history(
                 keyword=keyword,
-                median_price=core_prices[len(core_prices) // 2] if core_prices
-                    else all_prices[len(all_prices) // 2],
+                median_price=median_price or median(all_prices),
                 avg_price=round(sum(all_prices) / len(all_prices), 2),
                 filtered_avg=round(sum(core_prices) / len(core_prices), 2) if core_prices else None,
                 core_count=core_count,
@@ -471,63 +454,38 @@ class MonitorService:
         for item in items:
             existing = self.db.get_item(item["item_id"])
             is_new = existing is None
-            verdict = {"pass": False, "hard": [], "warn": []}
 
             # 已忽略的商品：后续抓取直接跳过（不更新价格/状态、不评估、不推送）
             if existing is not None and (existing["disposition"] or "new") == "ignored":
                 continue
 
+            if existing is not None and not item.get("seller_credit"):
+                item["seller_credit"] = existing["seller_credit"] or ""
+            # 新品和降价使用相同规则。风险字段展示本轮结论，不能累加过期价格警告。
+            verdict = evaluate_item(
+                item,
+                max_price=max_price,
+                min_price=min_price,
+                exclude_keywords=exclude_keywords,
+                must_include=must_include,
+                min_seller_credit=MIN_SELLER_CREDIT,
+                strict_unknown_credit=STRICT_UNKNOWN_CREDIT,
+                median_price=median_price,
+                reference_price=reference_price,
+                scam_rules=SCAM_RULES,
+                reseller_rules=RESELLER_RULES,
+                personal_signals=PERSONAL_SELLER_SIGNALS,
+                anomaly_ratio=PRICE_ANOMALY_RATIO,
+                hard_anomaly_ratio=PRICE_ANOMALY_HARD_RATIO,
+            )
+            item["risk_flags"] = "；".join(verdict["warn"])
+            item["deal_score"] = verdict["deal_score"]
+            item["deal_label"] = verdict["deal_label"]
             if is_new:
-                # 卖家信用 + 价格区间 + 排除词 + 必须包含 + 引流文案 综合评估
-                verdict = evaluate_item(
-                    item,
-                    max_price=max_price,
-                    min_price=min_price,
-                    exclude_keywords=exclude_keywords,
-                    must_include=must_include,
-                    min_seller_credit=MIN_SELLER_CREDIT,
-                    strict_unknown_credit=STRICT_UNKNOWN_CREDIT,
-                    median_price=median_price,
-                    reference_price=reference_price,
-                    scam_rules=SCAM_RULES,
-                    reseller_rules=RESELLER_RULES,
-                    personal_signals=PERSONAL_SELLER_SIGNALS,
-                    anomaly_ratio=PRICE_ANOMALY_RATIO,
-                    hard_anomaly_ratio=PRICE_ANOMALY_HARD_RATIO,
-                )
-                # 警告标记（如价格异常/夸张话术）随商品入库，推送时展示
-                item["risk_flags"] = "；".join(verdict["warn"])
                 if verdict["pass"]:
                     matches.append(item)
                 else:
                     filtered.append((item, verdict["hard"]))
-            else:
-                # 页面本轮没抓到信用时，回退到数据库里最后一次可信值。
-                if not item.get("seller_credit") and existing["seller_credit"]:
-                    item["seller_credit"] = existing["seller_credit"]
-                # 老商品每次降价也必须重新过硬校验，不能沿用首次入库时的结论。
-                verdict = evaluate_item(
-                    item,
-                    max_price=max_price,
-                    min_price=min_price,
-                    exclude_keywords=exclude_keywords,
-                    must_include=must_include,
-                    min_seller_credit=MIN_SELLER_CREDIT,
-                    strict_unknown_credit=STRICT_UNKNOWN_CREDIT,
-                    median_price=median_price,
-                    reference_price=reference_price,
-                    scam_rules=SCAM_RULES,
-                    reseller_rules=RESELLER_RULES,
-                    personal_signals=PERSONAL_SELLER_SIGNALS,
-                    anomaly_ratio=PRICE_ANOMALY_RATIO,
-                    hard_anomaly_ratio=PRICE_ANOMALY_HARD_RATIO,
-                )
-                # 保留已记录的风险说明；若当前重新评估发现警告则追加。
-                old_flags = existing["risk_flags"] or ""
-                current_flags = "；".join(verdict["warn"])
-                item["risk_flags"] = "；".join(dict.fromkeys(
-                    flag for flag in (old_flags + "；" + current_flags).split("；") if flag
-                ))
 
             result = self.db.upsert_item(item, keyword)
             if result["price_dropped"] and verdict["pass"]:
@@ -554,11 +512,13 @@ class MonitorService:
         #   · 监测区间内、推送区间外 → 只入库记录（市场分析可见），不推送
         #   · 已推送过（notified=1）的不再重复推送（幂等保障）
         notified_count = 0
-        push_matches = [
-            it for it in matches
-            if push_min <= float(it.get("price") or 0) <= push_max
-            and not (self.db.get_item(it["item_id"]) or {}).get("notified")
-        ]
+        push_matches = []
+        for it in matches:
+            if push_min <= it["price"] <= push_max:
+                row = self.db.get_item(it["item_id"])
+                if row is not None and not row["notified"]:
+                    push_matches.append(it)
+        push_matches.sort(key=lambda it: (-it["deal_score"], it["price"]))
         if len(push_matches) > BATCH_SUMMARY_THRESHOLD:
             # 全部标记已推送
             for it in push_matches:
@@ -611,8 +571,7 @@ class MonitorService:
             content += f"卖家信用: {item['seller_credit']}\n"
         if item.get("location"):
             content += f"地区: {item['location']}\n"
-        if item.get("risk_flags"):
-            content += f"⚠️ 注意: {item['risk_flags']}\n"
+        content += _evaluation_summary(item)
         url = item.get("url", "")
         ok = bool(await asyncio.to_thread(self.notifier.send, title, content, url))
         self.db.log_notification(
@@ -628,6 +587,7 @@ class MonitorService:
             f"原价: {_fmt_price(old_price)} → 现价: {_fmt_price(item['price'])} 💰\n"
             f"标题: {item['title']}\n"
         )
+        content += _evaluation_summary(item)
         url = item.get("url", "")
         ok = await asyncio.to_thread(self.notifier.send, title, content, url)
         self.db.log_notification(
@@ -641,21 +601,10 @@ def _fmt_price(price: float) -> str:
     return f"¥{price:.2f}".rstrip("0").rstrip(".")
 
 
-def _iqr_trim(prices: list[float]) -> list[float]:
-    """
-    用 IQR（四分位距）剔除统计极端值，返回主流价格带样本。
-    保留 [Q1 - 1.5*IQR, Q3 + 1.5*IQR] 之内的价格，
-    滤掉极低价的引流标价与极高配机型的离群值，使均值/中位数有参考意义。
-    样本过少（<5）时不做剔除，避免误删。
-    """
-    n = len(prices)
-    if n < IQR_MIN_SAMPLES:
-        return prices
-    q1 = prices[n // 4]
-    q3 = prices[3 * n // 4]
-    iqr = q3 - q1
-    if iqr <= 0:
-        return prices
-    lo = q1 - IQR_MULTIPLIER * iqr
-    hi = q3 + IQR_MULTIPLIER * iqr
-    return [p for p in prices if lo <= p <= hi]
+def _evaluation_summary(item: dict) -> str:
+    summary = ""
+    if item.get("deal_label"):
+        summary += f"参考: {item['deal_label']} · {item['deal_score']} 分\n"
+    if item.get("risk_flags"):
+        summary += f"⚠️ 注意: {item['risk_flags']}\n"
+    return summary

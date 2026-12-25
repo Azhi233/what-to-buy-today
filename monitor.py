@@ -19,6 +19,7 @@ import asyncio
 import hashlib
 import json
 import logging
+import math
 import os
 import random
 import re
@@ -84,16 +85,19 @@ def _hide_chrome_windows():
         # 窗口隐藏失败不影响监控（窗口仍位于屏幕外）
         logger.debug("隐藏浏览器窗口失败（窗口仍位于屏幕外）")
 
-# 常见 UA 池，随机选择，模拟不同用户
+# 以 ASCII 型号边界判断后缀；中文也是 Unicode 单词字符，不能直接用 \b。
 PRO_MODEL_WORDS = {
     "pro", "max", "plus", "mini", "ultra", "promax", "pro max",
     "ti", "super", "xt", "xtx", "x3d", "hx3d",
 }
 _COMPOUND_MODEL_RE = re.compile(
-    r"(\d{3,4})\s*(ti\s+super|ti|super|xt|xtx|hx3d|x3d)\b",
-    re.IGNORECASE,
+    r"(?<!\d)(\d{3,4})\s*(ti(?:\s*super)?|super|xtx?|(?:h[xs]?|x)\s*3d)(?![a-z0-9])",
 )
-_CPU_3D_RE = re.compile(r"(\d{4}\s*h[xs]?)\s*(3d)\b", re.IGNORECASE)
+_GPU_PREFIX_RE = re.compile(r"(rtx|gtx|rx)(?=\d{3,4})")
+# 数据库和 JSON 都使用双精度数；超出安全整数分值的标价不参与比较或求和。
+MAX_LISTING_PRICE = (2**53 - 1) / 100
+IQR_MULTIPLIER = 1.5
+IQR_MIN_SAMPLES = 5
 _DEAL_SCORE_CREDIT_BONUS = {5: 12, 4.5: 9, 4: 5, 3: 0, 2: -10, 1: -20, 0: -30}
 _PERSONAL_WEIGHT_SCALE = 8
 _RESELLER_PENALTY_PER_HIT = 12
@@ -898,19 +902,23 @@ class GoofishMonitor:
 
 def _normalize_model_text(text: str) -> str:
     """规范化常见复合型号后缀，避免 '5070 Ti' / '5070ti'、'9955 HX3D' / '9955hx3d' 拆分错配。"""
-    s = (text or "").lower()
-    s = _COMPOUND_MODEL_RE.sub(lambda m: m.group(1) + re.sub(r"\s+", "", m.group(2)), s)
-    s = _CPU_3D_RE.sub(lambda m: re.sub(r"\s+", "", m.group(1)) + m.group(2), s)
-    return s
+    s = _GPU_PREFIX_RE.sub(r"\1 ", (text or "").lower())
+    s = re.sub(r"(?<![a-z])pro\s*max(?![a-z])", " pro max ", s)
+    return _COMPOUND_MODEL_RE.sub(lambda m: "".join(m.group().split()), s)
+
+
+def _contains_model(title: str, token: str) -> bool:
+    # 数字不能命中更长的数字；带字母后缀时还须防止 XT 命中 XTX、Ti 命中 Ti Super。
+    left = r"(?<!\d)" if token[0].isdigit() else ""
+    right = r"(?!\d)" if token[-1].isdigit() else r"(?![a-z0-9])"
+    return re.search(left + re.escape(token) + right, title) is not None
 
 
 def matches_keyword(title: str, keyword: str) -> bool:
     """
     判断标题是否与搜索关键词相关（严格模式）。
     将关键词拆分为词元（中文词组 / 字母数字串）：
-      - 含较长主词（长度 >= 4，如 "iphone"、"dgx"、"switch"）时，还需再命中任一其他词元
-        （如搜 "DGX spark" 必须同时含 "dgx" 和 "spark"，杜绝 "大疆Spark" 混入）
-      - 不含主词时，需命中至少 2 个词元
+      - 单词查询命中自身即可（例如合并空格后的 5070ti）；多词查询至少命中两个不同词元
       - 若关键词含"型号数字词"（如 15 / 256 / m3 / 4090 / 5070ti / 9955hx3d）或型号后缀词
         （pro / max / ultra / ti / super / x3d 等），标题必须包含，杜绝 "5070" 冒充 "5070 Ti"
     用于过滤"猜你喜欢"推荐区、同名词的不同品类及不同型号商品。
@@ -919,28 +927,49 @@ def matches_keyword(title: str, keyword: str) -> bool:
         return False
     title_norm = _normalize_model_text(title)
     keyword_norm = _normalize_model_text(keyword)
-    tokens = re.findall(r"[\u4e00-\u9fa5]{2,}|[a-zA-Z0-9]+", keyword_norm)
+    tokens = {t for t in re.findall(r"[\u4e00-\u9fa5]{2,}|[a-z0-9]+", keyword_norm)
+              if len(t) >= 2 or t.isdigit()}
     if not tokens:
         return False
-
-    matched = [t for t in tokens if len(t) >= 2 and t in title_norm]
-
-    # 型号数字词与关键后缀词（如 15 / 5070ti / 4070tisuper / 9955hx3d / pro / ultra）必须全部命中。
-    model_tokens = [
-        t for t in tokens
-        if re.search(r"\d", t) and len(t) >= 2
-    ]
-    model_tokens.extend(t for t in tokens if t in PRO_MODEL_WORDS)
-    for t in model_tokens:
-        if t not in title_norm:
+    for t in tokens:
+        if any(c.isdigit() for c in t) and not _contains_model(title_norm, t):
             return False
+        if t in PRO_MODEL_WORDS and not re.search(r"(?<![a-z])" + re.escape(t) + r"(?![a-z])", title_norm):
+            return False
+    return sum(t in title_norm for t in tokens) >= min(2, len(tokens))
 
-    # 命中主词（较长词元）→ 还需任意一个其他词元
-    for t in matched:
-        if len(t) >= 4:
-            return len(matched) >= 2
-    # 无主词 → 需至少 2 个词元
-    return len(matched) >= 2
+
+def valid_listing_price(price) -> bool:
+    """只让有限正数进入市价统计和推送，避免无效标价污染参考价。"""
+    return isinstance(price, (int, float)) and not isinstance(price, bool) and 0 < price <= MAX_LISTING_PRICE
+
+
+def _iqr_trim(prices: list[float]) -> list[float]:
+    """用 1.5 倍四分位距剔除有序价格中的离群值，小样本不剔除。"""
+    n = len(prices)
+    if n < IQR_MIN_SAMPLES:
+        return prices
+    q1, q3 = prices[n // 4], prices[3 * n // 4]
+    if q3 <= q1:
+        return prices
+    margin = IQR_MULTIPLIER * (q3 - q1)
+    return [p for p in prices if q1 - margin <= p <= q3 + margin]
+
+
+def comparable_prices(items: list[dict], must_include: list[str], exclude_keywords: list[str],
+                      scam_rules: dict) -> list[float]:
+    """线上和离线共用可比样本；先匹配型号，再排除异配置、配件、硬过滤文案。预算不影响市价。"""
+    prices = []
+    for item in items:
+        title = item.get("title") or ""
+        if not title or not valid_listing_price(item.get("price")):
+            continue
+        if any(kw and kw not in title for kw in must_include) or any(kw and kw in title for kw in exclude_keywords):
+            continue
+        hard, _ = detect_scam(item, scam_rules=scam_rules)
+        if not hard:
+            prices.append(item["price"])
+    return _iqr_trim(sorted(prices))
 
 
 # ═══════════════════════════════════════════
@@ -968,7 +997,27 @@ def _item_text_blob(item: dict) -> str:
         item.get("description", "") or "",
         item.get("seller_history", "") or "",
     ]
-    return " ".join(p for p in parts if p)
+    return " ".join(str(p) for p in parts if p)
+
+
+def _seller_signals(text: str, rules: dict) -> tuple[list[str], int]:
+    hits = []
+    score = 0
+    for name, rule in rules.items():
+        # 最长优先，不让「高价回收」再命中一次「回收」。同一短语重复出现也只计一次。
+        words = sorted(filter(None, rule.get("keywords", [])), key=len, reverse=True)
+        if not words:
+            continue
+        seen = set()
+        for match in re.finditer("|".join(map(re.escape, words)), text):
+            word = match.group()
+            prefix = text[max(0, match.start() - 6):match.start()].rstrip()
+            if word in seen or prefix.endswith(("不", "没", "无", "非", "没有", "不是", "不支持", "拒绝")):
+                continue
+            seen.add(word)
+            hits.append(f"{name}({word})")
+            score += int(rule.get("weight", 1))
+    return hits, score
 
 
 def score_seller_authenticity(
@@ -982,23 +1031,8 @@ def score_seller_authenticity(
     仅做透明特征打分，不直接硬过滤，避免误杀正常卖家。
     """
     text = _item_text_blob(item)
-    personal_hits: list[str] = []
-    reseller_hits: list[str] = []
-    personal_score = 0
-    reseller_score = 0
-
-    for name, rule in (reseller_rules or {}).items():
-        for kw in rule.get("keywords", []):
-            if kw and kw in text:
-                reseller_hits.append(f"{name}({kw})")
-                reseller_score += int(rule.get("weight", 1))
-
-    for name, rule in (personal_signals or {}).items():
-        weight = int(rule.get("weight", 1))
-        for kw in rule.get("keywords", []):
-            if kw and kw in text:
-                personal_hits.append(f"{name}({kw})")
-                personal_score += weight
+    personal_hits, personal_score = _seller_signals(text, personal_signals or {})
+    reseller_hits, reseller_score = _seller_signals(text, reseller_rules or {})
 
     return {
         "personal_hits": personal_hits,
@@ -1065,12 +1099,12 @@ def detect_scam(
     anchor_price = reference_price if reference_price > 0 else median_price
     anchor_label = "外部锚点价" if reference_price > 0 else "市场中位价"
     price = item.get("price", 0) or 0
-    if anchor_price > 0 and price > 0:
+    if anchor_price > 0 and valid_listing_price(price) and anomaly_ratio > 0:
         if hard_anomaly_ratio > 0 and price < anchor_price * hard_anomaly_ratio:
             warn.append(
                 f"疑似极端低价/引流(低于{anchor_label} ¥{anchor_price:.0f} 的 {int(hard_anomaly_ratio * 100)}%)"
             )
-        elif anomaly_ratio > 0 and price < anchor_price * anomaly_ratio:
+        elif price < anchor_price * anomaly_ratio:
             warn.append(
                 f"价格仅为{anchor_label} ¥{anchor_price:.0f} 的 {int(anomaly_ratio * 100)}% 以下"
             )
@@ -1102,7 +1136,10 @@ def evaluate_item(
     warn: list[str] = []
 
     price = item.get("price", 0) or 0
-    if price < min_price:
+    if not valid_listing_price(price):
+        hard.append("价格无效")
+        price = 0
+    elif price < min_price:
         hard.append(f"低于最低价 ¥{min_price}")
     if price > max_price:
         hard.append(f"高于最高价 ¥{max_price}")
@@ -1150,13 +1187,14 @@ def evaluate_item(
         reseller_rules=reseller_rules,
         personal_signals=personal_signals,
     )
-    for hit in auth["reseller_hits"]:
-        warn.append(hit)
+    warn.extend(auth["reseller_hits"])
 
     anchor_price = reference_price if reference_price > 0 else median_price
     anchor_source = "external" if reference_price > 0 else ("median" if median_price > 0 else "none")
-    price_ratio = round(price / anchor_price, 4) if (anchor_price > 0 and price > 0) else 0.0
-    extreme_low = bool(anchor_price > 0 and price > 0 and hard_anomaly_ratio > 0
+    price_ratio = price / anchor_price if anchor_price > 0 and price > 0 else 0.0
+    if not math.isfinite(price_ratio):
+        price_ratio = sys.float_info.max
+    extreme_low = bool(anchor_price > 0 and price > 0 and anomaly_ratio > 0 and hard_anomaly_ratio > 0
                        and price < anchor_price * hard_anomaly_ratio)
     low_warn = bool(anchor_price > 0 and price > 0 and anomaly_ratio > 0
                     and price < anchor_price * anomaly_ratio)
@@ -1189,7 +1227,7 @@ def evaluate_item(
         "warn": warn,
         "anchor_price": anchor_price,
         "anchor_source": anchor_source,
-        "price_ratio": price_ratio,
+        "price_ratio": round(price_ratio, 4),
         "personal_hits": auth["personal_hits"],
         "reseller_hits": auth["reseller_hits"],
         "authenticity_score": auth["net_score"],

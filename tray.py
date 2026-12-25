@@ -20,7 +20,6 @@ import time
 import urllib.request
 
 from PIL import Image, ImageDraw
-import pystray
 
 # 触发 config._load_dotenv()：让 .env 中的 HOST/PORT 等环境变量在读取前生效，
 # 与 app.py / run.py 的配置来源保持一致
@@ -154,6 +153,9 @@ def _create_icon_image() -> Image.Image:
 
 
 def main():
+    # pystray 在导入时便会连接图形后端；仅启动托盘时才需要它。
+    import pystray
+
     if not _acquire_single_instance():
         print("托盘已在运行，本次启动已忽略（单实例保护）")
         return

@@ -96,7 +96,9 @@ class BarkNotifier:
         title = f"闲鱼批量: {keyword} 发现 {total} 条新品"
         lines = [f"监控词: {keyword}", f"共 {total} 条，价格 {pmin:.0f}~{pmax:.0f}，仅展示前 {max_lines} 条："]
         for it in items[:max_lines]:
-            lines.append(f"¥{it.get('price',0):.0f} {it.get('title','')[:22]}")
+            label = f" [{it['deal_label']}]" if it.get("deal_label") else ""
+            warning = " ⚠️" if it.get("risk_flags") else ""
+            lines.append(f"¥{it.get('price',0):.0f}{label} {it.get('title','')[:22]}{warning}")
         lines.append("详情见仪表盘：市场分析 / 通知记录")
         return title, "\n".join(lines)
 
