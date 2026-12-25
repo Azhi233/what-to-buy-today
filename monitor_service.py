@@ -11,8 +11,9 @@ import threading
 import time
 from datetime import datetime
 
-from config import (MIN_SELLER_CREDIT, MONITOR_ITEMS, MONITOR_SETTINGS, PRICE_ANOMALY_RATIO,
-                    SCAM_RULES, STRICT_UNKNOWN_CREDIT)
+from config import (MIN_SELLER_CREDIT, MONITOR_ITEMS, MONITOR_SETTINGS,
+                    PERSONAL_SELLER_SIGNALS, PRICE_ANOMALY_HARD_RATIO, PRICE_ANOMALY_RATIO,
+                    RESELLER_RULES, SCAM_RULES, STRICT_UNKNOWN_CREDIT)
 from database import Database, parse_exclude_keywords
 from monitor import GoofishMonitor, evaluate_item
 from notifier import BarkNotifier, NotifierManager
@@ -85,6 +86,7 @@ def seed_products_from_config(db: Database) -> int:
             must_include=",".join(item.get("must_include", [])),
             push_min_price=item.get("push_min_price", 0),
             push_max_price=item.get("push_max_price", 0),
+            reference_price=item.get("reference_price", 0),
             enabled=1,
         )
         count += 1
@@ -413,6 +415,7 @@ class MonitorService:
         # 留空（0）时回退到监测区间 = 与监测区间一致（全部推送）。
         push_min = float(product["push_min_price"] or 0) or min_price
         push_max = float(product["push_max_price"] or 0) or max_price
+        reference_price = float(product["reference_price"] or 0) if "reference_price" in product.keys() else 0.0
 
         items = await monitor.search(
             keyword,
@@ -485,8 +488,12 @@ class MonitorService:
                     min_seller_credit=MIN_SELLER_CREDIT,
                     strict_unknown_credit=STRICT_UNKNOWN_CREDIT,
                     median_price=median_price,
+                    reference_price=reference_price,
                     scam_rules=SCAM_RULES,
+                    reseller_rules=RESELLER_RULES,
+                    personal_signals=PERSONAL_SELLER_SIGNALS,
                     anomaly_ratio=PRICE_ANOMALY_RATIO,
+                    hard_anomaly_ratio=PRICE_ANOMALY_HARD_RATIO,
                 )
                 # 警告标记（如价格异常/夸张话术）随商品入库，推送时展示
                 item["risk_flags"] = "；".join(verdict["warn"])
@@ -508,8 +515,12 @@ class MonitorService:
                     min_seller_credit=MIN_SELLER_CREDIT,
                     strict_unknown_credit=STRICT_UNKNOWN_CREDIT,
                     median_price=median_price,
+                    reference_price=reference_price,
                     scam_rules=SCAM_RULES,
+                    reseller_rules=RESELLER_RULES,
+                    personal_signals=PERSONAL_SELLER_SIGNALS,
                     anomaly_ratio=PRICE_ANOMALY_RATIO,
+                    hard_anomaly_ratio=PRICE_ANOMALY_HARD_RATIO,
                 )
                 # 保留已记录的风险说明；若当前重新评估发现警告则追加。
                 old_flags = existing["risk_flags"] or ""

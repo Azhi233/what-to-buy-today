@@ -103,6 +103,7 @@ if _MONITOR_KEYWORD:
             "keyword": _MONITOR_KEYWORD,
             "max_price": _env_int("MONITOR_MAX_PRICE", 5000),
             "min_price": _env_int("MONITOR_MIN_PRICE", 0),
+            "reference_price": _env_int("MONITOR_REFERENCE_PRICE", 0),
             "exclude_keywords": [s.strip() for s in _exclude_raw.split(",") if s.strip()],
             "must_include": [s.strip() for s in _must_raw.split(",") if s.strip()],
         }
@@ -215,9 +216,43 @@ SCAM_RULES = {
     },
 }
 
-# 价格异常提醒：商品价格低于同关键词本轮市场中位价该比例时，推送中标记提醒。
-# 设为 0 关闭。真捡漏和引流标低价都符合此特征，因此只标记、不过滤。
-PRICE_ANOMALY_RATIO = 0.5
+# 专业二手商/倒爷话术特征（默认全部 mode="mark"，避免误杀真实个人卖家）。
+# 命中后在风险标记中提示，并扣减卖家真实度分（authenticity_score）。
+RESELLER_RULES = {
+    "疑似二手商话术": {
+        "keywords": [
+            "女生自用", "充新", "仅拆封", "可置换", "支持置换",
+            "专业回收", "高价回收", "回收", "批发", "多台",
+            "实体店", "档口", "同城店铺", "支持花呗", "支持分期", "本店",
+        ],
+        "mode": "mark",
+    },
+}
+
+# 真实个人卖家正向信号（权重越高，越像真实一手自用卖家）。
+PERSONAL_SELLER_SIGNALS = {
+    "购机凭证": {
+        "keywords": [
+            "电子发票", "有发票", "带发票", "发票齐全",
+            "订单截图", "购机记录", "实付截图",
+        ],
+        "weight": 2,
+    },
+    "个人特征": {
+        "keywords": [
+            "自用一手", "一手自用", "个人闲置", "箱说全", "原盒原装",
+            "在保", "官保", "可验货宝", "支持验货宝", "急出",
+            "换台式", "毕业出", "搬家出",
+        ],
+        "weight": 1,
+    },
+}
+
+# 价格异常提醒：商品价格低于锚点价（优先外部 reference_price，否则本轮市场中位价）该比例时标记提醒。
+# 设为 0 关闭。真捡漏和钓鱼/翻修低价都符合此特征，因此只标记、不过滤。
+PRICE_ANOMALY_RATIO = 0.75
+# 极端低价提醒阈值（低于锚点价该比例时升级提示为“疑似极端低价/引流”）。
+PRICE_ANOMALY_HARD_RATIO = 0.5
 
 # ═══════════════════════════════════════════
 #  推送通知配置（选择一个或多个开启即可）

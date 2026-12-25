@@ -13,6 +13,8 @@
   登录状态会保存在浏览器配置目录（user_data_dir）中，之后监控自动复用。
 """
 
+from __future__ import annotations
+
 import asyncio
 import hashlib
 import json
@@ -23,14 +25,20 @@ import re
 import subprocess
 import sys
 import time
-from typing import Optional
+from typing import Any, Optional
 
-from playwright.async_api import (
-    async_playwright,
-    BrowserContext,
-    Page,
-    TimeoutError as PlaywrightTimeoutError,
-)
+try:
+    from playwright.async_api import (
+        async_playwright,
+        BrowserContext,
+        Page,
+        TimeoutError as PlaywrightTimeoutError,
+    )
+except ModuleNotFoundError:  # 允许离线筛选工具与纯函数单测在无 Playwright 环境下运行
+    async_playwright = None
+    BrowserContext = Any
+    Page = Any
+    PlaywrightTimeoutError = TimeoutError
 
 logger = logging.getLogger(__name__)
 
@@ -77,7 +85,21 @@ def _hide_chrome_windows():
         logger.debug("隐藏浏览器窗口失败（窗口仍位于屏幕外）")
 
 # 常见 UA 池，随机选择，模拟不同用户
-PRO_MODEL_WORDS = {"pro", "max", "plus", "mini", "ultra", "promax", "pro max"}
+PRO_MODEL_WORDS = {
+    "pro", "max", "plus", "mini", "ultra", "promax", "pro max",
+    "ti", "super", "xt", "xtx", "x3d", "hx3d",
+}
+_COMPOUND_MODEL_RE = re.compile(
+    r"(\d{3,4})\s*(ti\s+super|ti|super|xt|xtx|hx3d|x3d)\b",
+    re.IGNORECASE,
+)
+_CPU_3D_RE = re.compile(r"(\d{4}\s*h[xs]?)\s*(3d)\b", re.IGNORECASE)
+_DEAL_SCORE_CREDIT_BONUS = {5: 12, 4.5: 9, 4: 5, 3: 0, 2: -10, 1: -20, 0: -30}
+_PERSONAL_WEIGHT_SCALE = 8
+_RESELLER_PENALTY_PER_HIT = 12
+_RESELLER_SCORE_THRESHOLD = 1
+_EXTREME_LOW_PENALTY = 30
+_LOW_PRICE_WARN_PENALTY = 10
 
 # ── 万元缩写判定阈值（C5，见 R4/E6 修复）──
 WAN_UNIT = 10000                        # 万元换算倍率（"X.YY 万" = X.YY × 10000）
@@ -240,6 +262,8 @@ class GoofishMonitor:
         """启动持久化浏览器（保留登录状态）。"""
         if self._context:
             return
+        if async_playwright is None:
+            raise RuntimeError("未安装 playwright，请先执行 `pip install -r requirements.txt` 并安装 Chromium")
         self._playwright = await async_playwright().start()
 
         headless = self.settings.get("headless", False)
@@ -872,6 +896,14 @@ class GoofishMonitor:
         await asyncio.sleep(random.uniform(min_sec, max_sec))
 
 
+def _normalize_model_text(text: str) -> str:
+    """规范化常见复合型号后缀，避免 '5070 Ti' / '5070ti'、'9955 HX3D' / '9955hx3d' 拆分错配。"""
+    s = (text or "").lower()
+    s = _COMPOUND_MODEL_RE.sub(lambda m: m.group(1) + re.sub(r"\s+", "", m.group(2)), s)
+    s = _CPU_3D_RE.sub(lambda m: re.sub(r"\s+", "", m.group(1)) + m.group(2), s)
+    return s
+
+
 def matches_keyword(title: str, keyword: str) -> bool:
     """
     判断标题是否与搜索关键词相关（严格模式）。
@@ -879,27 +911,28 @@ def matches_keyword(title: str, keyword: str) -> bool:
       - 含较长主词（长度 >= 4，如 "iphone"、"dgx"、"switch"）时，还需再命中任一其他词元
         （如搜 "DGX spark" 必须同时含 "dgx" 和 "spark"，杜绝 "大疆Spark" 混入）
       - 不含主词时，需命中至少 2 个词元
-      - 若关键词含"型号数字词"（如 15 / 256 / m3 / 4090），标题必须包含，杜绝 "14" 冒充 "15"
+      - 若关键词含"型号数字词"（如 15 / 256 / m3 / 4090 / 5070ti / 9955hx3d）或型号后缀词
+        （pro / max / ultra / ti / super / x3d 等），标题必须包含，杜绝 "5070" 冒充 "5070 Ti"
     用于过滤"猜你喜欢"推荐区、同名词的不同品类及不同型号商品。
     """
     if not keyword or not title:
         return False
-    title_lower = title.lower()
-    tokens = re.findall(r"[\u4e00-\u9fa5]{2,}|[a-zA-Z0-9]+", keyword)
+    title_norm = _normalize_model_text(title)
+    keyword_norm = _normalize_model_text(keyword)
+    tokens = re.findall(r"[\u4e00-\u9fa5]{2,}|[a-zA-Z0-9]+", keyword_norm)
     if not tokens:
         return False
 
-    matched = [t for t in tokens if len(t) >= 2 and t.lower() in title_lower]
+    matched = [t for t in tokens if len(t) >= 2 and t in title_norm]
 
-    # 型号数字词：含数字的词元（如 "15"、"256"、"m3"、"a7m4"、"4090"）是区分型号的关键，
-    # 标题必须命中全部，防止 "iPhone 14" 混入 "iPhone 15"，"4060" 冒充 "4090" 等。
+    # 型号数字词与关键后缀词（如 15 / 5070ti / 4070tisuper / 9955hx3d / pro / ultra）必须全部命中。
     model_tokens = [
         t for t in tokens
         if re.search(r"\d", t) and len(t) >= 2
     ]
-    model_tokens.extend(t for t in tokens if t.lower() in PRO_MODEL_WORDS)
+    model_tokens.extend(t for t in tokens if t in PRO_MODEL_WORDS)
     for t in model_tokens:
-        if t.lower() not in title_lower:
+        if t not in title_norm:
             return False
 
     # 命中主词（较长词元）→ 还需任意一个其他词元
@@ -927,27 +960,94 @@ def credit_score(credit_text: str) -> Optional[float]:
     return None
 
 
+def _item_text_blob(item: dict) -> str:
+    """合并商品可用于规则匹配的文本字段（兼容离线导入的 description/seller_history）。"""
+    parts = [
+        item.get("title", "") or "",
+        item.get("status", "") or "",
+        item.get("description", "") or "",
+        item.get("seller_history", "") or "",
+    ]
+    return " ".join(p for p in parts if p)
+
+
+def score_seller_authenticity(
+    item: dict,
+    reseller_rules: Optional[dict] = None,
+    personal_signals: Optional[dict] = None,
+) -> dict:
+    """
+    评估卖家更接近「真实个人一手」还是「专业二手商」。
+    返回 {personal_hits, reseller_hits, personal_score, reseller_score, net_score}。
+    仅做透明特征打分，不直接硬过滤，避免误杀正常卖家。
+    """
+    text = _item_text_blob(item)
+    personal_hits: list[str] = []
+    reseller_hits: list[str] = []
+    personal_score = 0
+    reseller_score = 0
+
+    for name, rule in (reseller_rules or {}).items():
+        for kw in rule.get("keywords", []):
+            if kw and kw in text:
+                reseller_hits.append(f"{name}({kw})")
+                reseller_score += int(rule.get("weight", 1))
+
+    for name, rule in (personal_signals or {}).items():
+        weight = int(rule.get("weight", 1))
+        for kw in rule.get("keywords", []):
+            if kw and kw in text:
+                personal_hits.append(f"{name}({kw})")
+                personal_score += weight
+
+    return {
+        "personal_hits": personal_hits,
+        "reseller_hits": reseller_hits,
+        "personal_score": personal_score,
+        "reseller_score": reseller_score,
+        "net_score": personal_score - reseller_score,
+    }
+
+
+def _classify_deal_label(price_ratio: float, reseller_score: int, personal_score: int,
+                         extreme_low: bool, anomaly_ratio: float) -> str:
+    """根据锚点比与卖家真实度生成易读标签。"""
+    if extreme_low:
+        return "高危低价"
+    if reseller_score >= _RESELLER_SCORE_THRESHOLD and reseller_score > personal_score:
+        return "疑似二手商"
+    if price_ratio > 0 and anomaly_ratio > 0 and price_ratio < anomaly_ratio:
+        return "偏低警惕"
+    if price_ratio > 0 and price_ratio <= 0.90 and personal_score >= 1:
+        return "个人好价"
+    if price_ratio > 0 and price_ratio <= 1.02:
+        return "价格合理"
+    if price_ratio > 1.02:
+        return "偏贵"
+    return "待核价"
+
+
 def detect_scam(
     item: dict,
     median_price: float = 0,
     scam_rules: Optional[dict] = None,
     anomaly_ratio: float = 0.5,
+    reference_price: float = 0,
+    hard_anomaly_ratio: float = 0.0,
 ) -> tuple[list[str], list[str]]:
     """
     识别引流/虚假商品文案。
     返回 (硬过滤原因, 警告标记)：
       - 硬过滤：站外导流、先款定金、仿品标识（脱离平台/明确假货，直接过滤）
       - 警告标记：夸张承诺、压力话术、规避用语、价格异常（可能误伤，仅提示）
-    触发词配置见 config.py 的 SCAM_RULES。
+    若传入 reference_price > 0，优先以外部公允锚点价判定低价异常，避免样本中位价被商家高挂污染。
     """
     if scam_rules is None:
         scam_rules = {}
     hard: list[str] = []
     warn: list[str] = []
 
-    title = item.get("title", "") or ""
-    status = item.get("status", "") or ""
-    text = f"{title} {status}"
+    text = _item_text_blob(item)
 
     for name, rule in scam_rules.items():
         mode = rule.get("mode", "mark")
@@ -961,11 +1061,19 @@ def detect_scam(
     if PHONE_RE.search(text):
         warn.append("标题含手机号(疑似站外联系)")
 
-    # 价格明显低于市场中位数 → 真捡漏 or 引流标低价
+    # 价格明显低于锚点价（外部 reference_price 优先，其次市场中位价）→ 真捡漏 or 引流/翻修标低价
+    anchor_price = reference_price if reference_price > 0 else median_price
+    anchor_label = "外部锚点价" if reference_price > 0 else "市场中位价"
     price = item.get("price", 0) or 0
-    if median_price > 0 and price > 0 and anomaly_ratio > 0:
-        if price < median_price * anomaly_ratio:
-            warn.append(f"价格仅为市场中位价 ¥{median_price:.0f} 的 {int(anomaly_ratio * 100)}% 以下")
+    if anchor_price > 0 and price > 0:
+        if hard_anomaly_ratio > 0 and price < anchor_price * hard_anomaly_ratio:
+            warn.append(
+                f"疑似极端低价/引流(低于{anchor_label} ¥{anchor_price:.0f} 的 {int(hard_anomaly_ratio * 100)}%)"
+            )
+        elif anomaly_ratio > 0 and price < anchor_price * anomaly_ratio:
+            warn.append(
+                f"价格仅为{anchor_label} ¥{anchor_price:.0f} 的 {int(anomaly_ratio * 100)}% 以下"
+            )
 
     return hard, warn
 
@@ -981,11 +1089,14 @@ def evaluate_item(
     median_price: float = 0,
     scam_rules: Optional[dict] = None,
     anomaly_ratio: float = 0.5,
+    reference_price: float = 0,
+    reseller_rules: Optional[dict] = None,
+    personal_signals: Optional[dict] = None,
+    hard_anomaly_ratio: float = 0.0,
 ) -> dict:
     """
-    综合评估商品是否值得推送。
-    返回 {"pass": bool, "hard": [过滤原因], "warn": [警告标记]}。
-    任一硬性原因（价格区间/排除词/必须包含/信用过低/高风险文案）都会导致不推送。
+    综合评估商品是否值得推送，并输出可排序的透明评分。
+    保留原有键 {pass, hard, warn}，新增锚点比、卖家真实度与综合得分字段。
     """
     hard: list[str] = []
     warn: list[str] = []
@@ -1008,24 +1119,80 @@ def evaluate_item(
 
     # 卖家信用过滤：信用等级低于门槛则过滤
     credit = item.get("seller_credit", "") or ""
+    c_score: Optional[float] = None
     if credit:
-        score = credit_score(credit)
+        c_score = credit_score(credit)
         threshold = credit_score(min_seller_credit)
-        if score is not None and threshold is not None and score < threshold:
+        if c_score is not None and threshold is not None and c_score < threshold:
             hard.append(f"卖家信用过低({credit})")
-        elif score is None:
+        elif c_score is None:
             (hard if strict_unknown_credit else warn).append("卖家信用未知")
     elif strict_unknown_credit:
         hard.append("卖家信用未知")
     else:
         warn.append("卖家信用未知")
 
-    # 引流文案识别
+    # 引流/诈骗文案 + 低价异常识别（优先外部公允锚点价）
     scam_hard, scam_warn = detect_scam(
-        item, median_price=median_price,
-        scam_rules=scam_rules, anomaly_ratio=anomaly_ratio,
+        item,
+        median_price=median_price,
+        scam_rules=scam_rules,
+        anomaly_ratio=anomaly_ratio,
+        reference_price=reference_price,
+        hard_anomaly_ratio=hard_anomaly_ratio,
     )
     hard.extend(scam_hard)
     warn.extend(scam_warn)
 
-    return {"pass": not hard, "hard": hard, "warn": warn}
+    # 专业二手商与个人真实度信号
+    auth = score_seller_authenticity(
+        item,
+        reseller_rules=reseller_rules,
+        personal_signals=personal_signals,
+    )
+    for hit in auth["reseller_hits"]:
+        warn.append(hit)
+
+    anchor_price = reference_price if reference_price > 0 else median_price
+    anchor_source = "external" if reference_price > 0 else ("median" if median_price > 0 else "none")
+    price_ratio = round(price / anchor_price, 4) if (anchor_price > 0 and price > 0) else 0.0
+    extreme_low = bool(anchor_price > 0 and price > 0 and hard_anomaly_ratio > 0
+                       and price < anchor_price * hard_anomaly_ratio)
+    low_warn = bool(anchor_price > 0 and price > 0 and anomaly_ratio > 0
+                    and price < anchor_price * anomaly_ratio)
+
+    # 综合分（50 为基准，越值得看越高；极端低价/疑似二手商显著扣分）
+    deal_score = 50.0
+    if price_ratio > 0 and not extreme_low:
+        deal_score += max(-25.0, min(25.0, (1.0 - price_ratio) * 100.0))
+    if c_score is not None:
+        deal_score += _DEAL_SCORE_CREDIT_BONUS.get(c_score, 0)
+    deal_score += min(24, auth["personal_score"] * _PERSONAL_WEIGHT_SCALE)
+    deal_score -= min(36, auth["reseller_score"] * _RESELLER_PENALTY_PER_HIT)
+    if extreme_low:
+        deal_score -= _EXTREME_LOW_PENALTY
+    elif low_warn:
+        deal_score -= _LOW_PRICE_WARN_PENALTY
+    deal_score_int = int(round(max(0.0, min(100.0, deal_score))))
+
+    deal_label = _classify_deal_label(
+        price_ratio=price_ratio,
+        reseller_score=auth["reseller_score"],
+        personal_score=auth["personal_score"],
+        extreme_low=extreme_low,
+        anomaly_ratio=anomaly_ratio,
+    )
+
+    return {
+        "pass": not hard,
+        "hard": hard,
+        "warn": warn,
+        "anchor_price": anchor_price,
+        "anchor_source": anchor_source,
+        "price_ratio": price_ratio,
+        "personal_hits": auth["personal_hits"],
+        "reseller_hits": auth["reseller_hits"],
+        "authenticity_score": auth["net_score"],
+        "deal_score": deal_score_int,
+        "deal_label": deal_label,
+    }

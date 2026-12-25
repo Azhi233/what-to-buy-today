@@ -7,6 +7,7 @@ from monitor import (
     matches_keyword,
     parse_price,
     parse_price_extended,
+    score_seller_authenticity,
 )
 from monitor_service import _iqr_trim
 
@@ -89,6 +90,17 @@ def test_matches_keyword_requires_model_suffixes():
 def test_matches_keyword_empty_input():
     assert not matches_keyword("", "iPhone 15")
     assert not matches_keyword("二手iPhone", "")
+
+
+def test_matches_keyword_compound_gpu_and_cpu_suffixes():
+    """复合型号后缀必须严格匹配，杜绝 5070 混进 5070 Ti、9955HX 混进 9955HX3D。"""
+    assert matches_keyword("苍龙16 Ultra 9955HX3D RTX 5070 Ti 32G", "苍龙16 Ultra 9955HX3D 5070 Ti")
+    assert matches_keyword("苍龙16 Ultra 9955 hx3d 5070ti", "苍龙16 Ultra 9955HX3D 5070 Ti")
+    assert not matches_keyword("苍龙16 Ultra 9955HX3D RTX 5070 32G", "苍龙16 Ultra 9955HX3D 5070 Ti")
+    assert not matches_keyword("苍龙16 Ultra 9955HX RTX 5070 Ti 32G", "苍龙16 Ultra 9955HX3D 5070 Ti")
+    assert not matches_keyword("苍龙16 Pro 9955HX3D RTX 5070 Ti 32G", "苍龙16 Ultra 9955HX3D 5070 Ti")
+    assert matches_keyword("RTX4070TiSuper 16G", "RTX 4070 Ti Super")
+    assert not matches_keyword("RTX 4070 Ti 12G", "RTX 4070 Ti Super")
 
 
 # ── evaluate_item：排除词 ─────────────────────────────────────
@@ -252,3 +264,60 @@ def test_evaluate_item_sets_anomaly_ratio_zero_disables_warning():
         anomaly_ratio=0,
     )
     assert all("价格仅为市场中位价" not in w for w in verdict["warn"])
+
+
+def test_detect_scam_external_reference_price_overrides_polluted_median():
+    """外部 reference_price 优先于样本中位价，防止商家高挂污染锚点。"""
+    hard, warn = detect_scam(
+        {"title": "RTX 5070 Ti 笔记本", "price": 8000},
+        median_price=10000,
+        reference_price=12000,
+        anomaly_ratio=0.75,
+        hard_anomaly_ratio=0.5,
+    )
+    assert hard == []
+    assert any("外部锚点价" in w for w in warn)
+
+    _, warn_extreme = detect_scam(
+        {"title": "RTX 5070 Ti 笔记本", "price": 5500},
+        reference_price=12000,
+        anomaly_ratio=0.75,
+        hard_anomaly_ratio=0.5,
+    )
+    assert any("极端低价" in w for w in warn_extreme)
+
+
+def test_score_seller_authenticity_distinguishes_personal_vs_reseller():
+    reseller_rules = {"疑似二手商话术": {"keywords": ["女生自用", "充新", "回收", "多台"], "mode": "mark"}}
+    personal_signals = {
+        "购机凭证": {"keywords": ["电子发票", "订单截图"], "weight": 2},
+        "个人特征": {"keywords": ["箱说全", "在保"], "weight": 1},
+    }
+    personal = score_seller_authenticity(
+        {"title": "魔霸9 5070Ti 电子发票 箱说全 在保"},
+        reseller_rules=reseller_rules,
+        personal_signals=personal_signals,
+    )
+    reseller = score_seller_authenticity(
+        {"title": "魔霸9 5070Ti 女生自用 充新 回收 多台"},
+        reseller_rules=reseller_rules,
+        personal_signals=personal_signals,
+    )
+    assert personal["net_score"] == 4
+    assert reseller["net_score"] == -4
+
+    v_personal = evaluate_item(
+        {"title": "魔霸9 5070Ti 电子发票 箱说全 在保", "price": 11500, "seller_credit": "信用极好"},
+        max_price=16000, min_price=8000, exclude_keywords=[],
+        reference_price=13000, reseller_rules=reseller_rules,
+        personal_signals=personal_signals, anomaly_ratio=0.75, hard_anomaly_ratio=0.5,
+    )
+    v_reseller = evaluate_item(
+        {"title": "魔霸9 5070Ti 女生自用 充新 回收 多台", "price": 11500, "seller_credit": "信用极好"},
+        max_price=16000, min_price=8000, exclude_keywords=[],
+        reference_price=13000, reseller_rules=reseller_rules,
+        personal_signals=personal_signals, anomaly_ratio=0.75, hard_anomaly_ratio=0.5,
+    )
+    assert v_personal["deal_label"] == "个人好价"
+    assert v_reseller["deal_label"] == "疑似二手商"
+    assert v_personal["deal_score"] > v_reseller["deal_score"]
